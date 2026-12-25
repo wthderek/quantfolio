@@ -1,0 +1,10 @@
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+data_cache
+.pytest_cache
+tests
+deploy_hf.py
+.git
