@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 import uuid
 from fastapi import APIRouter, HTTPException, Query
 
@@ -285,6 +286,7 @@ def suggest_endpoint(request: SuggestRequest) -> SuggestResponse:
         )
 
     provider = get_provider()
+    t0 = time.monotonic()
     try:
         prices_df, warnings = provider.get_price_history(
             tickers=tickers,
@@ -292,19 +294,24 @@ def suggest_endpoint(request: SuggestRequest) -> SuggestResponse:
             end_date=request.end_date,
             skip_missing_or_late=True,
         )
+        t_fetch = time.monotonic() - t0
+        logger.info("Suggest fetched %d/%d tickers in %.1fs", prices_df.shape[1], len(tickers), t_fetch)
         rf_series, rf_warn = provider.get_risk_free_rate(prices_df.index)
         warnings.extend(rf_warn)
         cpi_series = None
         if request.inflation_adjusted:
             cpi_series, cpi_warn = provider.get_cpi(prices_df.index)
             warnings.extend(cpi_warn)
-        return suggest_portfolios(
+        t_opt = time.monotonic()
+        resp = suggest_portfolios(
             request=request,
             prices_df=prices_df,
             rf_series=rf_series,
             cpi_series=cpi_series,
             warnings=warnings,
         )
+        logger.info("Suggest optimized in %.1fs (total %.1fs)", time.monotonic() - t_opt, time.monotonic() - t0)
+        return resp
     except MarketDataError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:

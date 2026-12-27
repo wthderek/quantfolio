@@ -131,6 +131,31 @@ class YahooFredDataProvider(MarketDataProvider):
         self.cache = cache
         self.ttl_hours = ttl_hours
 
+    def _fetch_stooq_ticker(self, ticker: str, start: str) -> pd.Series | None:
+        """Free fallback using Stooq daily US CSV when Yahoo Finance rate-limits shared cloud IPs."""
+        sym = ticker.upper().strip()
+        if not sym or any(ch in sym for ch in ("^", "=", " ")):
+            return None
+        url = f"https://stooq.com/q/d/l/?s={sym.lower().replace('.', '-')}.us&i=d"
+        try:
+            resp = requests.get(url, timeout=6)
+            if resp.status_code != 200 or not resp.text or "Date,Open" not in resp.text[:80]:
+                return None
+            df = pd.read_csv(io.StringIO(resp.text))
+            if "Date" not in df.columns or "Close" not in df.columns or df.empty:
+                return None
+            idx = pd.to_datetime(df["Date"], errors="coerce")
+            vals = pd.to_numeric(df["Close"], errors="coerce")
+            ser = pd.Series(vals.values, index=idx, name=sym, dtype=float).dropna().sort_index()
+            ser = ser[ser > 0]
+            ser = ser[~ser.index.duplicated(keep="last")]
+            if start:
+                ser = ser.loc[ser.index >= pd.to_datetime(start)]
+            return ser if not ser.empty else None
+        except Exception as exc:
+            logger.debug("Stooq fallback failed for %s: %s", sym, exc)
+            return None
+
     def _download_yfinance(
         self,
         tickers: list[str],
@@ -144,23 +169,24 @@ class YahooFredDataProvider(MarketDataProvider):
         t0 = time.monotonic()
 
         def _budget_exceeded() -> bool:
-            return max_seconds is not None and (time.monotonic() - t0) >= max_seconds and len(results) >= 6
+            return max_seconds is not None and (time.monotonic() - t0) >= max_seconds
 
-        # Pass 1: Paced small batches to reduce Yahoo Finance 429 bursts & peak RAM
+        # Pass 1: Single-threaded paced batches with timeout to avoid Yahoo 429 bursts & 512MB RAM spikes
         for i in range(0, len(tickers), chunk_size):
             if _budget_exceeded():
                 logger.info("Download time budget (%.0fs) reached with %d tickers.", max_seconds or 0, len(results))
                 break
             chunk = tickers[i : i + chunk_size]
             if i > 0:
-                time.sleep(0.35)
+                time.sleep(0.25)
             try:
                 raw = yf.download(
                     tickers=chunk if len(chunk) > 1 else chunk[0],
                     start=start,
                     auto_adjust=True,
                     progress=False,
-                    threads=True,
+                    threads=False,
+                    timeout=8,
                 )
             except Exception as exc:
                 logger.warning("yfinance pass 1 failed for chunk %s: %s", chunk[:5], exc)
@@ -174,13 +200,13 @@ class YahooFredDataProvider(MarketDataProvider):
         missing = [t for t in tickers if t not in results or results[t].empty]
         if missing and not (max_seconds is not None and len(results) >= 16) and not _budget_exceeded():
             logger.info("Retrying %d missing ticker(s) serially via yfinance...", len(missing))
-            time.sleep(0.8)
+            time.sleep(0.4)
             for i in range(0, len(missing), 5):
                 if _budget_exceeded():
                     break
                 chunk = missing[i : i + 5]
                 if i > 0:
-                    time.sleep(0.4)
+                    time.sleep(0.25)
                 try:
                     raw = yf.download(
                         tickers=chunk if len(chunk) > 1 else chunk[0],
@@ -188,6 +214,7 @@ class YahooFredDataProvider(MarketDataProvider):
                         auto_adjust=True,
                         progress=False,
                         threads=False,
+                        timeout=8,
                     )
                 except Exception as exc:
                     logger.warning("yfinance pass 2 failed for chunk %s: %s", chunk, exc)
@@ -197,15 +224,19 @@ class YahooFredDataProvider(MarketDataProvider):
                 if len(missing) > 5:
                     gc.collect()
 
-        # Pass 3: Single-ticker Ticker.history() fallback for stragglers (up to 6)
+        # Pass 3: Stooq CSV fallback (zero Yahoo 429) then single-ticker Yahoo fallback (up to 8)
         still_missing = [t for t in tickers if t not in results or results[t].empty]
         if still_missing and not (max_seconds is not None and len(results) >= 12) and not _budget_exceeded():
-            for t in still_missing[:6]:
+            for t in still_missing[:8]:
                 if _budget_exceeded():
                     break
-                time.sleep(0.25)
+                stooq_s = self._fetch_stooq_ticker(t, start)
+                if stooq_s is not None and not stooq_s.empty:
+                    results[t] = stooq_s
+                    continue
+                time.sleep(0.2)
                 try:
-                    hist = yf.Ticker(t).history(start=start, auto_adjust=True)
+                    hist = yf.Ticker(t).history(start=start, auto_adjust=True, timeout=8)
                     extracted = _extract_close_frame(hist, [t])
                     if t in extracted and not extracted[t].empty:
                         results[t] = extracted[t]
