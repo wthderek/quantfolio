@@ -160,7 +160,7 @@ class YahooFredDataProvider(MarketDataProvider):
         self,
         tickers: list[str],
         start: str,
-        chunk_size: int = 8,
+        chunk_size: int = 4,
         max_seconds: float | None = None,
     ) -> dict[str, pd.Series]:
         if not tickers:
@@ -171,7 +171,7 @@ class YahooFredDataProvider(MarketDataProvider):
         def _budget_exceeded() -> bool:
             return max_seconds is not None and (time.monotonic() - t0) >= max_seconds
 
-        # Pass 1: Single-threaded paced batches with timeout to avoid Yahoo 429 bursts & 512MB RAM spikes
+        # Pass 1: Small single-threaded batches with short timeout so Yahoo 429s fail fast
         for i in range(0, len(tickers), chunk_size):
             if _budget_exceeded():
                 logger.info("Download time budget (%.0fs) reached with %d tickers.", max_seconds or 0, len(results))
@@ -186,7 +186,7 @@ class YahooFredDataProvider(MarketDataProvider):
                     auto_adjust=True,
                     progress=False,
                     threads=False,
-                    timeout=8,
+                    timeout=6,
                 )
             except Exception as exc:
                 logger.warning("yfinance pass 1 failed for chunk %s: %s", chunk[:5], exc)
@@ -198,13 +198,13 @@ class YahooFredDataProvider(MarketDataProvider):
 
         # Pass 2: Serial retry on any tickers missed due to rate limits / crumb race
         missing = [t for t in tickers if t not in results or results[t].empty]
-        if missing and not (max_seconds is not None and len(results) >= 16) and not _budget_exceeded():
+        if missing and not (max_seconds is not None and len(results) >= 8) and not _budget_exceeded():
             logger.info("Retrying %d missing ticker(s) serially via yfinance...", len(missing))
-            time.sleep(0.4)
-            for i in range(0, len(missing), 5):
+            time.sleep(0.35)
+            for i in range(0, len(missing), 4):
                 if _budget_exceeded():
                     break
-                chunk = missing[i : i + 5]
+                chunk = missing[i : i + 4]
                 if i > 0:
                     time.sleep(0.25)
                 try:
@@ -214,20 +214,20 @@ class YahooFredDataProvider(MarketDataProvider):
                         auto_adjust=True,
                         progress=False,
                         threads=False,
-                        timeout=8,
+                        timeout=6,
                     )
                 except Exception as exc:
                     logger.warning("yfinance pass 2 failed for chunk %s: %s", chunk, exc)
                     continue
                 results.update(_extract_close_frame(raw, chunk))
                 del raw
-                if len(missing) > 5:
+                if len(missing) > 4:
                     gc.collect()
 
-        # Pass 3: Stooq CSV fallback (zero Yahoo 429) then single-ticker Yahoo fallback (up to 8)
+        # Pass 3: Stooq CSV fallback (zero Yahoo 429) then single-ticker Yahoo fallback (up to 6)
         still_missing = [t for t in tickers if t not in results or results[t].empty]
-        if still_missing and not (max_seconds is not None and len(results) >= 12) and not _budget_exceeded():
-            for t in still_missing[:8]:
+        if still_missing and not (max_seconds is not None and len(results) >= 10) and not _budget_exceeded():
+            for t in still_missing[:6]:
                 if _budget_exceeded():
                     break
                 stooq_s = self._fetch_stooq_ticker(t, start)
@@ -236,7 +236,7 @@ class YahooFredDataProvider(MarketDataProvider):
                     continue
                 time.sleep(0.2)
                 try:
-                    hist = yf.Ticker(t).history(start=start, auto_adjust=True, timeout=8)
+                    hist = yf.Ticker(t).history(start=start, auto_adjust=True, timeout=6)
                     extracted = _extract_close_frame(hist, [t])
                     if t in extracted and not extracted[t].empty:
                         results[t] = extracted[t]
@@ -259,6 +259,7 @@ class YahooFredDataProvider(MarketDataProvider):
         tickers: list[str],
         force_deep_history: bool = False,
         max_seconds: float | None = None,
+        max_cold_fetch: int | None = None,
     ) -> list[str]:
         warnings: list[str] = []
         unique = list(dict.fromkeys([t.upper().strip() for t in tickers if t.strip()]))
@@ -279,9 +280,19 @@ class YahooFredDataProvider(MarketDataProvider):
             else:
                 missing_full.append(t)
 
+        # Cap cold uncached downloads per screening request so cloud containers never time out
+        if max_cold_fetch is not None and len(missing_full) > max_cold_fetch:
+            deferred = len(missing_full) - max_cold_fetch
+            missing_full = missing_full[:max_cold_fetch]
+            warnings.append(
+                f"Fetched first {max_cold_fetch} uncached ticker(s) to stay fast; run again to cache {deferred} more."
+            )
+
         # Fetch brand new tickers (or deep-history upgrades) from 1960-01-01
         if missing_full:
-            fetched = self._download_yfinance(missing_full, start="1960-01-01", max_seconds=max_seconds)
+            fetched = self._download_yfinance(
+                missing_full, start="1960-01-01", chunk_size=4, max_seconds=max_seconds
+            )
             failed_tickers: list[str] = []
             for t in missing_full:
                 if t in fetched and not fetched[t].empty:
@@ -302,7 +313,9 @@ class YahooFredDataProvider(MarketDataProvider):
                 for _, d in incremental
             )
             inc_tickers = [t for t, _ in incremental]
-            fetched = self._download_yfinance(inc_tickers, start=min_overlap, max_seconds=max_seconds)
+            fetched = self._download_yfinance(
+                inc_tickers, start=min_overlap, chunk_size=4, max_seconds=max_seconds
+            )
             restated: list[str] = []
             for t in inc_tickers:
                 fresh = fetched.get(t)
@@ -379,6 +392,7 @@ class YahooFredDataProvider(MarketDataProvider):
         sim_ticker: str,
         memo: dict[str, pd.Series],
         warnings: list[str],
+        skip_fetch: bool = False,
     ) -> pd.Series:
         key = sim_ticker.upper().strip()
         if key in memo:
@@ -388,14 +402,15 @@ class YahooFredDataProvider(MarketDataProvider):
             return pd.Series(dtype=float)
 
         # Gather all Yahoo symbols needed directly by this spec (live + proxy legs)
-        yahoo_needed: list[str] = []
-        if spec.live_ticker:
-            yahoo_needed.append(spec.live_ticker)
-        for leg in spec.legs:
-            if leg.source == "yahoo":
-                yahoo_needed.append(leg.symbol)
-        if yahoo_needed:
-            self._ensure_tickers_cached(yahoo_needed, force_deep_history=True)
+        if not skip_fetch:
+            yahoo_needed: list[str] = []
+            if spec.live_ticker:
+                yahoo_needed.append(spec.live_ticker)
+            for leg in spec.legs:
+                if leg.source == "yahoo":
+                    yahoo_needed.append(leg.symbol)
+            if yahoo_needed:
+                self._ensure_tickers_cached(yahoo_needed, force_deep_history=True)
 
         live_s = self.cache.get_prices(spec.live_ticker) if spec.live_ticker else pd.Series(dtype=float)
         if not live_s.empty:
@@ -403,7 +418,7 @@ class YahooFredDataProvider(MarketDataProvider):
 
         # Derived leveraged or return-stacked simulated ticker
         if spec.derived_kind == "leveraged" and spec.base_sim_ticker:
-            base_s = self._resolve_simulated_ticker(spec.base_sim_ticker, memo, warnings)
+            base_s = self._resolve_simulated_ticker(spec.base_sim_ticker, memo, warnings, skip_fetch=skip_fetch)
             if base_s.empty:
                 memo[key] = live_s
                 return live_s
@@ -428,7 +443,7 @@ class YahooFredDataProvider(MarketDataProvider):
             comp_map: dict[str, pd.Series] = {}
             union_idx = pd.DatetimeIndex([])
             for comp_t, _ in spec.stacked_weights:
-                cs = self._resolve_simulated_ticker(comp_t, memo, warnings)
+                cs = self._resolve_simulated_ticker(comp_t, memo, warnings, skip_fetch=skip_fetch)
                 if not cs.empty:
                     comp_map[comp_t] = cs
                     union_idx = union_idx.union(cs.index)
@@ -515,7 +530,8 @@ class YahooFredDataProvider(MarketDataProvider):
             warnings.extend(
                 self._ensure_tickers_cached(
                     regular_tickers,
-                    max_seconds=20.0 if skip_missing_or_late else None,
+                    max_seconds=15.0 if skip_missing_or_late else None,
+                    max_cold_fetch=12 if skip_missing_or_late else None,
                 )
             )
 
@@ -559,12 +575,13 @@ class YahooFredDataProvider(MarketDataProvider):
                 self._ensure_tickers_cached(
                     list(dict.fromkeys(sim_yahoo_all)),
                     force_deep_history=True,
-                    max_seconds=20.0 if skip_missing_or_late else None,
+                    max_seconds=15.0 if skip_missing_or_late else None,
+                    max_cold_fetch=12 if skip_missing_or_late else None,
                 )
 
             sim_memo: dict[str, pd.Series] = {}
             for st in sim_tickers:
-                s = self._resolve_simulated_ticker(st, sim_memo, warnings)
+                s = self._resolve_simulated_ticker(st, sim_memo, warnings, skip_fetch=True)
                 if s.empty:
                     missing.append(st)
                 else:

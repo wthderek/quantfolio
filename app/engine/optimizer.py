@@ -5,7 +5,6 @@ import pandas as pd
 from scipy.cluster.hierarchy import leaves_list, linkage
 from scipy.optimize import minimize
 from scipy.spatial.distance import squareform
-from sklearn.covariance import LedoitWolf
 
 from app.config import TRADING_DAYS_PER_YEAR
 from app.data.universe import STOCK_OPTIMIZATION_DISCLAIMER, UNIVERSE_BY_TICKER
@@ -40,14 +39,24 @@ OBJECTIVE_LABELS: dict[OptimizationObjective, str] = {
 
 
 def estimate_shrunk_covariance(daily_returns: pd.DataFrame) -> np.ndarray:
-    """Annualized covariance matrix regularized with Ledoit-Wolf shrinkage."""
+    """Annualized covariance matrix regularized with exact analytical Ledoit-Wolf shrinkage (pure NumPy)."""
     x = daily_returns.to_numpy(dtype=float)
-    if x.shape[1] == 1:
-        var = float(np.var(x[:, 0], ddof=1)) if len(x) > 1 else 0.0
+    t_obs, p = x.shape
+    if p == 1:
+        var = float(np.var(x[:, 0], ddof=1)) if t_obs > 1 else 0.0
         return np.array([[max(var * TRADING_DAYS_PER_YEAR, 1e-8)]], dtype=float)
+    if t_obs < 2:
+        return np.eye(p, dtype=float) * 1e-4
     try:
-        lw = LedoitWolf().fit(x)
-        cov = lw.covariance_ * TRADING_DAYS_PER_YEAR
+        xc = x - np.mean(x, axis=0, keepdims=True)
+        emp_cov = (xc.T @ xc) / float(t_obs)
+        mu = float(np.trace(emp_cov)) / float(p)
+        delta_sq = float(np.sum((emp_cov - mu * np.eye(p)) ** 2))
+        x2 = xc * xc
+        beta_num = float(np.sum((x2.T @ x2) / float(t_obs) - emp_cov * emp_cov))
+        beta_sq = beta_num / float(t_obs)
+        shrinkage = float(np.clip(beta_sq / max(delta_sq, 1e-18), 0.0, 1.0)) if delta_sq > 1e-18 else 1.0
+        cov = ((1.0 - shrinkage) * emp_cov + shrinkage * mu * np.eye(p)) * TRADING_DAYS_PER_YEAR
     except Exception:
         cov = np.cov(x, rowvar=False, ddof=1) * TRADING_DAYS_PER_YEAR
     # Ensure symmetry & positive definiteness
