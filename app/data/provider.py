@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import io
 import logging
 import time
@@ -130,13 +131,26 @@ class YahooFredDataProvider(MarketDataProvider):
         self.cache = cache
         self.ttl_hours = ttl_hours
 
-    def _download_yfinance(self, tickers: list[str], start: str, chunk_size: int = 12) -> dict[str, pd.Series]:
+    def _download_yfinance(
+        self,
+        tickers: list[str],
+        start: str,
+        chunk_size: int = 8,
+        max_seconds: float | None = None,
+    ) -> dict[str, pd.Series]:
         if not tickers:
             return {}
         results: dict[str, pd.Series] = {}
+        t0 = time.monotonic()
 
-        # Pass 1: Paced small batches to reduce Yahoo Finance 429 bursts
+        def _budget_exceeded() -> bool:
+            return max_seconds is not None and (time.monotonic() - t0) >= max_seconds and len(results) >= 6
+
+        # Pass 1: Paced small batches to reduce Yahoo Finance 429 bursts & peak RAM
         for i in range(0, len(tickers), chunk_size):
+            if _budget_exceeded():
+                logger.info("Download time budget (%.0fs) reached with %d tickers.", max_seconds or 0, len(results))
+                break
             chunk = tickers[i : i + chunk_size]
             if i > 0:
                 time.sleep(0.35)
@@ -152,13 +166,18 @@ class YahooFredDataProvider(MarketDataProvider):
                 logger.warning("yfinance pass 1 failed for chunk %s: %s", chunk[:5], exc)
                 continue
             results.update(_extract_close_frame(raw, chunk))
+            del raw
+            if len(tickers) > chunk_size:
+                gc.collect()
 
         # Pass 2: Serial retry on any tickers missed due to rate limits / crumb race
         missing = [t for t in tickers if t not in results or results[t].empty]
-        if missing:
+        if missing and not (max_seconds is not None and len(results) >= 16) and not _budget_exceeded():
             logger.info("Retrying %d missing ticker(s) serially via yfinance...", len(missing))
-            time.sleep(1.0)
+            time.sleep(0.8)
             for i in range(0, len(missing), 5):
+                if _budget_exceeded():
+                    break
                 chunk = missing[i : i + 5]
                 if i > 0:
                     time.sleep(0.4)
@@ -174,18 +193,24 @@ class YahooFredDataProvider(MarketDataProvider):
                     logger.warning("yfinance pass 2 failed for chunk %s: %s", chunk, exc)
                     continue
                 results.update(_extract_close_frame(raw, chunk))
+                del raw
+                if len(missing) > 5:
+                    gc.collect()
 
-        # Pass 3: Single-ticker Ticker.history() fallback for stragglers (up to 30)
+        # Pass 3: Single-ticker Ticker.history() fallback for stragglers (up to 6)
         still_missing = [t for t in tickers if t not in results or results[t].empty]
-        for t in still_missing[:30]:
-            time.sleep(0.25)
-            try:
-                hist = yf.Ticker(t).history(start=start, auto_adjust=True)
-                extracted = _extract_close_frame(hist, [t])
-                if t in extracted and not extracted[t].empty:
-                    results[t] = extracted[t]
-            except Exception as exc:
-                logger.warning("yfinance single-ticker fallback failed for %s: %s", t, exc)
+        if still_missing and not (max_seconds is not None and len(results) >= 12) and not _budget_exceeded():
+            for t in still_missing[:6]:
+                if _budget_exceeded():
+                    break
+                time.sleep(0.25)
+                try:
+                    hist = yf.Ticker(t).history(start=start, auto_adjust=True)
+                    extracted = _extract_close_frame(hist, [t])
+                    if t in extracted and not extracted[t].empty:
+                        results[t] = extracted[t]
+                except Exception as exc:
+                    logger.warning("yfinance single-ticker fallback failed for %s: %s", t, exc)
 
         return results
 
@@ -198,7 +223,12 @@ class YahooFredDataProvider(MarketDataProvider):
         rel_diff = np.abs(c_vals - f_vals) / np.maximum(np.abs(c_vals), 1e-12)
         return bool((rel_diff > tol).any())
 
-    def _ensure_tickers_cached(self, tickers: list[str], force_deep_history: bool = False) -> list[str]:
+    def _ensure_tickers_cached(
+        self,
+        tickers: list[str],
+        force_deep_history: bool = False,
+        max_seconds: float | None = None,
+    ) -> list[str]:
         warnings: list[str] = []
         unique = list(dict.fromkeys([t.upper().strip() for t in tickers if t.strip()]))
 
@@ -220,7 +250,7 @@ class YahooFredDataProvider(MarketDataProvider):
 
         # Fetch brand new tickers (or deep-history upgrades) from 1960-01-01
         if missing_full:
-            fetched = self._download_yfinance(missing_full, start="1960-01-01")
+            fetched = self._download_yfinance(missing_full, start="1960-01-01", max_seconds=max_seconds)
             failed_tickers: list[str] = []
             for t in missing_full:
                 if t in fetched and not fetched[t].empty:
@@ -241,7 +271,7 @@ class YahooFredDataProvider(MarketDataProvider):
                 for _, d in incremental
             )
             inc_tickers = [t for t, _ in incremental]
-            fetched = self._download_yfinance(inc_tickers, start=min_overlap)
+            fetched = self._download_yfinance(inc_tickers, start=min_overlap, max_seconds=max_seconds)
             restated: list[str] = []
             for t in inc_tickers:
                 fresh = fetched.get(t)
@@ -451,7 +481,12 @@ class YahooFredDataProvider(MarketDataProvider):
 
         warnings: list[str] = []
         if regular_tickers:
-            warnings.extend(self._ensure_tickers_cached(regular_tickers))
+            warnings.extend(
+                self._ensure_tickers_cached(
+                    regular_tickers,
+                    max_seconds=35.0 if skip_missing_or_late else None,
+                )
+            )
 
         series_map: dict[str, pd.Series] = {}
         missing: list[str] = []

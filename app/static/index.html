@@ -2130,10 +2130,17 @@
     }
 
     async function apiJson(url, options) {
-      const res = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
-        ...options,
-      });
+      let res;
+      try {
+        res = await fetch(url, {
+          headers: { "Content-Type": "application/json" },
+          ...options,
+        });
+      } catch {
+        throw new Error(
+          "Connection failed or timed out (if on Render Free Tier, the server may be waking up or Yahoo Finance was slow — please wait a few seconds and retry)."
+        );
+      }
       if (!res.ok) {
         let msg = `Request failed (${res.status})`;
         try {

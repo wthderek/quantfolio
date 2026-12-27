@@ -857,7 +857,7 @@ def suggest_portfolios(
     evaluated_count = int(prices_df.shape[1])
     full_daily_rets = prices_df.pct_change().dropna()
     rf_aligned = rf_series.reindex(full_daily_rets.index).ffill().bfill().fillna(0.0)
-    daily_rets = _prescreen_universe(full_daily_rets, rf_aligned, request.objective, max_assets=32)
+    daily_rets = _prescreen_universe(full_daily_rets, rf_aligned, request.objective, max_assets=24)
     tickers = list(daily_rets.columns)
     if evaluated_count > len(tickers):
         all_warnings.append(
@@ -902,6 +902,7 @@ def suggest_portfolios(
         margin_spread=request.margin_spread,
         extra_constraints=stock_constraints if stock_constraints else None,
         per_asset_upper_bounds=upper_bounds if has_stocks else None,
+        n_random_starts=3,
     )
     h_opt = _enforce_max_holdings(
         _prune_and_normalize(w_opt, tickers, request.allow_leverage),
@@ -960,6 +961,7 @@ def suggest_portfolios(
             extra_constraints=stock_constraints if (stock_constraints and obj != "hrp") else None,
             per_asset_upper_bounds=upper_bounds if (has_stocks and obj != "hrp") else None,
             seed=42 + added,
+            n_random_starts=2,
         )
         h_alt = _enforce_max_holdings(
             _prune_and_normalize(w_alt, tickers, False if obj == "hrp" else request.allow_leverage),
@@ -997,7 +999,7 @@ def suggest_portfolios(
         rf_daily=rf_aligned,
         max_single_weight=request.max_single_weight,
         margin_spread=request.margin_spread,
-        n_points=20,
+        n_points=14,
     )
     for sp in suggestions:
         frontier.append(

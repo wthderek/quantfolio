@@ -494,8 +494,13 @@ def get_suggest_tickers(
     asset_classes: list[str] | None = None,
     min_aum_billions: float = 1.0,
     start_date: str | None = None,
+    max_etfs: int = 36,
 ) -> list[str]:
-    """Filter ETF universe by asset class, AUM >= min_aum_billions, and inception year vs start_date."""
+    """
+    Filter ETF universe by asset class, AUM >= min_aum_billions, and inception year vs start_date.
+    When more than `max_etfs` match, keep a diverse set of leaders (core defaults, top per category,
+    then highest AUM) so cold cloud downloads stay fast and well within 512 MB RAM limits.
+    """
     allowed = set(asset_classes) if asset_classes else None
     start_year: int | None = None
     if start_date and len(start_date) >= 4:
@@ -512,16 +517,45 @@ def get_suggest_tickers(
 
     if start_year is not None:
         eligible = [a for a in filtered if a.inception_year <= start_year]
-        # Keep a reasonable minimum if user picked a very early start date (e.g. 1995)
         if len(eligible) >= 4:
             filtered = eligible
     else:
-        # When "Max" range is selected, prefer longer-history ETFs so common window stays deep
         deep = [a for a in filtered if a.inception_year <= 2012 or a.core_default]
         if len(deep) >= 6:
             filtered = deep
 
-    return [a.ticker for a in filtered]
+    if len(filtered) <= max_etfs:
+        return [a.ticker for a in filtered]
+
+    sorted_by_aum = sorted(filtered, key=lambda a: a.aum_billions, reverse=True)
+    picked: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ticker: str) -> None:
+        if ticker not in seen and len(picked) < max_etfs:
+            picked.append(ticker)
+            seen.add(ticker)
+
+    # 1. Core default anchors first
+    for a in sorted_by_aum:
+        if a.core_default:
+            _add(a.ticker)
+
+    # 2. Up to 2 top-AUM ETFs per distinct category for broad coverage without duplicates
+    cat_counts: dict[str, int] = {}
+    for a in sorted_by_aum:
+        cnt = cat_counts.get(a.category, 0)
+        if cnt < 2:
+            _add(a.ticker)
+            cat_counts[a.category] = cnt + 1
+
+    # 3. Fill any remaining slots by highest AUM
+    for a in sorted_by_aum:
+        _add(a.ticker)
+        if len(picked) >= max_etfs:
+            break
+
+    return picked
 
 
 def get_suggest_universe_tickers(
@@ -544,7 +578,7 @@ def get_suggest_universe_tickers(
             start_year = None
 
     if universe_mode == "etfs_only":
-        return get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date)
+        return get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=36)
 
     # Filter stocks by market cap floor and inception year
     eligible_stocks = [a for a in stocks if a.aum_billions >= min_stock_mcap_billions]
@@ -557,21 +591,31 @@ def get_suggest_universe_tickers(
         if len(deep) >= 8:
             eligible_stocks = deep
 
-    if universe_mode == "stocks_only":
-        return [a.ticker for a in eligible_stocks]
+    def _pick_diverse_stocks(pool: list[UniverseAsset], limit: int, per_sector: int) -> list[str]:
+        by_cap = sorted(pool, key=lambda a: a.aum_billions, reverse=True)
+        out: list[str] = []
+        seen_t: set[str] = set()
+        sec_cnt: dict[str, int] = {}
+        for a in by_cap:
+            sec = a.sector or a.category
+            if sec_cnt.get(sec, 0) < per_sector and a.ticker not in seen_t:
+                out.append(a.ticker)
+                seen_t.add(a.ticker)
+                sec_cnt[sec] = sec_cnt.get(sec, 0) + 1
+            if len(out) >= limit:
+                return out
+        for a in by_cap:
+            if a.ticker not in seen_t:
+                out.append(a.ticker)
+                seen_t.add(a.ticker)
+            if len(out) >= limit:
+                break
+        return out
 
-    # core_satellite: combine ETFs + blue-chip stocks
-    etf_tickers = get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date)
-    # Keep up to 40 top market-cap stocks across all sectors so download stays snappy
-    stock_sorted = sorted(eligible_stocks, key=lambda a: a.aum_billions, reverse=True)
-    picked_stocks: list[str] = []
-    seen_sectors: dict[str, int] = {}
-    for a in stock_sorted:
-        sec = a.sector or a.category
-        cnt = seen_sectors.get(sec, 0)
-        if cnt < 4:
-            picked_stocks.append(a.ticker)
-            seen_sectors[sec] = cnt + 1
-        if len(picked_stocks) >= 40:
-            break
+    if universe_mode == "stocks_only":
+        return _pick_diverse_stocks(eligible_stocks, limit=30, per_sector=3)
+
+    # core_satellite: capped diverse ETFs + top sector-balanced blue-chip stocks (<= 36 total)
+    etf_tickers = get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=20)
+    picked_stocks = _pick_diverse_stocks(eligible_stocks, limit=16, per_sector=2)
     return list(dict.fromkeys(etf_tickers + picked_stocks))
