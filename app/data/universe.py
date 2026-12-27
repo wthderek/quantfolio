@@ -494,7 +494,7 @@ def get_suggest_tickers(
     asset_classes: list[str] | None = None,
     min_aum_billions: float = 1.0,
     start_date: str | None = None,
-    max_etfs: int = 36,
+    max_etfs: int = 24,
 ) -> list[str]:
     """
     Filter ETF universe by asset class, AUM >= min_aum_billions, and inception year vs start_date.
@@ -578,7 +578,7 @@ def get_suggest_universe_tickers(
             start_year = None
 
     if universe_mode == "etfs_only":
-        return get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=36)
+        return get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=24)
 
     # Filter stocks by market cap floor and inception year
     eligible_stocks = [a for a in stocks if a.aum_billions >= min_stock_mcap_billions]
@@ -613,9 +613,9 @@ def get_suggest_universe_tickers(
         return out
 
     if universe_mode == "stocks_only":
-        return _pick_diverse_stocks(eligible_stocks, limit=30, per_sector=3)
+        return _pick_diverse_stocks(eligible_stocks, limit=22, per_sector=2)
 
-    # core_satellite: capped diverse ETFs + top sector-balanced blue-chip stocks (<= 36 total)
-    etf_tickers = get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=20)
-    picked_stocks = _pick_diverse_stocks(eligible_stocks, limit=16, per_sector=2)
+    # core_satellite: capped diverse ETFs + top sector-balanced blue-chip stocks (<= 26 total)
+    etf_tickers = get_suggest_tickers(etfs, asset_classes, min_aum_billions, start_date, max_etfs=14)
+    picked_stocks = _pick_diverse_stocks(eligible_stocks, limit=12, per_sector=2)
     return list(dict.fromkeys(etf_tickers + picked_stocks))

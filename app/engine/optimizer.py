@@ -364,6 +364,31 @@ def solve_optimal_weights(
     cov_ann = estimate_shrunk_covariance(daily_returns)
     daily_spread = float(margin_spread) / TRADING_DAYS_PER_YEAR
 
+    mu_ann = np.mean(rets_np, axis=0) * TRADING_DAYS_PER_YEAR
+    ex_rets_np = rets_np - rf_np[:, None]
+    mu_ex_ann = np.mean(ex_rets_np, axis=0) * TRADING_DAYS_PER_YEAR
+
+    # Fast weekly-compounded proxy arrays for path-dependent SLSQP loops on very long histories
+    if len(rets_np) > 1500 and (
+        objective in ("max_sortino", "min_drawdown", "min_cvar", "max_omega", "all_regime", "max_yield")
+        or max_drawdown is not None
+    ):
+        step = 5
+        n_full = (len(rets_np) // step) * step
+        opt_rets_np = np.expm1(
+            np.log1p(np.clip(rets_np[:n_full], -0.9999, None)).reshape(-1, step, n).sum(axis=1)
+        )
+        opt_rf_np = np.expm1(
+            np.log1p(np.clip(rf_np[:n_full], -0.9999, None)).reshape(-1, step).sum(axis=1)
+        )
+        periods_per_year = float(TRADING_DAYS_PER_YEAR) / step
+        opt_ex_np = opt_rets_np - opt_rf_np[:, None]
+    else:
+        opt_rets_np = rets_np
+        opt_rf_np = rf_np
+        opt_ex_np = ex_rets_np
+        periods_per_year = float(TRADING_DAYS_PER_YEAR)
+
     # Special closed-form / dedicated solvers when no tight target constraints are active
     has_metric_constraints = any(
         v is not None for v in (max_volatility, max_drawdown, min_cagr, min_sharpe, min_sortino, min_yield)
@@ -493,23 +518,47 @@ def solve_optimal_weights(
             ]
 
     def _objective_fn(w: np.ndarray) -> float:
-        cagr, vol, sharpe, sortino, max_dd = _portfolio_stats_fast(w, rets_np, rf_np, cov_ann, daily_spread)
-        if objective == "max_sortino":
-            return -sortino
-        if objective == "max_sharpe":
-            return -sharpe
+        # Fast analytical / matrix-only objectives (zero full-history cumprod overhead)
         if objective == "min_volatility":
-            return vol
-        if objective == "min_drawdown":
-            return abs(max_dd) + 0.05 * vol
-        if objective == "max_cagr":
-            return -cagr
+            return float(w @ cov_ann @ w)
         if objective == "risk_parity":
             port_var = max(float(w @ cov_ann @ w), 1e-12)
             rc = (w * (cov_ann @ w)) / port_var
             return float(np.sum((rc - 1.0 / n) ** 2))
-        if objective == "hrp":
+        if not allow_leverage:
+            if objective == "max_sharpe" or objective == "hrp":
+                vol = float(np.sqrt(max(float(w @ cov_ann @ w), 1e-12)))
+                return -float(w @ mu_ex_ann) / max(vol, 1e-6)
+            if objective == "max_cagr":
+                return -(float(w @ mu_ann) - 0.5 * float(w @ cov_ann @ w))
+            if objective == "max_sortino":
+                port_ex = opt_ex_np @ w
+                down = np.minimum(port_ex, 0.0)
+                down_dev = float(np.sqrt(np.mean(down * down) * periods_per_year))
+                return -(float(np.mean(port_ex)) * periods_per_year) / max(down_dev, 1e-8)
+            if objective == "min_cvar":
+                port_r = opt_rets_np @ w
+                q05 = float(np.percentile(port_r, 5))
+                tail = port_r[port_r <= q05]
+                vol = float(np.sqrt(max(float(w @ cov_ann @ w), 1e-12)))
+                cvar_loss = -float(np.mean(tail)) * np.sqrt(periods_per_year) if len(tail) > 0 else 0.0
+                return cvar_loss + 0.02 * vol
+            if objective == "max_omega":
+                excess = opt_ex_np @ w
+                gains = float(np.sum(np.maximum(excess, 0.0)))
+                losses = float(np.sum(np.maximum(-excess, 0.0)))
+                return -min(gains / max(losses, 1e-8), 20.0)
+
+        # Path-based or leveraged objectives
+        cagr, vol, sharpe, sortino, max_dd = _portfolio_stats_fast(w, rets_np, rf_np, cov_ann, daily_spread)
+        if objective == "max_sortino":
+            return -sortino
+        if objective == "max_sharpe" or objective == "hrp":
             return -sharpe
+        if objective == "min_drawdown":
+            return abs(max_dd) + 0.05 * vol
+        if objective == "max_cagr":
+            return -cagr
         if objective == "all_regime":
             if not regime_slices:
                 return -sortino
@@ -565,7 +614,7 @@ def solve_optimal_weights(
             method="SLSQP",
             bounds=bounds,
             constraints=constraints,
-            options={"maxiter": 250, "ftol": 1e-7},
+            options={"maxiter": 120, "ftol": 1e-6},
         )
         cand = res.x
         if np.any(np.isnan(cand)) or np.any(np.isinf(cand)):
@@ -602,7 +651,7 @@ def solve_optimal_weights(
             method="SLSQP",
             bounds=bounds,
             constraints=base_constraints,
-            options={"maxiter": 250, "ftol": 1e-7},
+            options={"maxiter": 120, "ftol": 1e-6},
         )
         if np.any(np.isnan(res.x)) or np.any(np.isinf(res.x)):
             continue
@@ -630,31 +679,45 @@ def compute_efficient_frontier(
     margin_spread: float = 0.015,
     n_points: int = 20,
 ) -> list[FrontierPoint]:
-    """Trace the long-only constrained Efficient Frontier curve across volatility levels."""
+    """Trace the long-only constrained Efficient Frontier curve using analytical gradients."""
     n = daily_returns.shape[1]
     if n < 2:
         return []
     rets_np = daily_returns.to_numpy(dtype=float)
     rf_np = rf_daily.reindex(daily_returns.index).ffill().bfill().fillna(0.0).to_numpy(dtype=float)
     cov_ann = estimate_shrunk_covariance(daily_returns)
+    mu_ann = np.mean(rets_np, axis=0) * TRADING_DAYS_PER_YEAR
     daily_spread = float(margin_spread) / TRADING_DAYS_PER_YEAR
     eff_cap = max(max_single_weight, 1.0 / n + 1e-4)
     bounds = [(0.0, min(1.0, eff_cap)) for _ in range(n)]
+    eq_w = np.ones(n, dtype=float) / n
+    eq_con = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}]
 
-    # Anchor min-vol and max-return portfolios
-    w_min, _, _ = solve_optimal_weights(
-        daily_returns, rf_daily, objective="min_volatility",
-        max_single_weight=max_single_weight, allow_leverage=False, margin_spread=margin_spread,
+    # Fast analytical-gradient anchors for min-variance and max-return
+    res_min = minimize(
+        lambda w: float(w @ cov_ann @ w),
+        eq_w,
+        jac=lambda w: 2.0 * (cov_ann @ w),
+        method="SLSQP",
+        bounds=bounds,
+        constraints=eq_con,
+        options={"maxiter": 100, "ftol": 1e-7},
     )
-    w_max, _, _ = solve_optimal_weights(
-        daily_returns, rf_daily, objective="max_cagr",
-        max_single_weight=max_single_weight, allow_leverage=False, margin_spread=margin_spread,
-    )
-    s_min = _portfolio_stats_fast(w_min, rets_np, rf_np, cov_ann, daily_spread)
-    s_max = _portfolio_stats_fast(w_max, rets_np, rf_np, cov_ann, daily_spread)
+    w_min = res_min.x if (res_min.success and not np.any(np.isnan(res_min.x))) else eq_w
 
-    low_vol = s_min[1]
-    high_vol = max(s_max[1], low_vol + 0.01)
+    res_max = minimize(
+        lambda w: -float(w @ mu_ann),
+        eq_w,
+        jac=lambda w: -mu_ann,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=eq_con,
+        options={"maxiter": 100, "ftol": 1e-7},
+    )
+    w_max = res_max.x if (res_max.success and not np.any(np.isnan(res_max.x))) else eq_w
+
+    low_vol = float(np.sqrt(max(float(w_min @ cov_ann @ w_min), 1e-12)))
+    high_vol = max(float(np.sqrt(max(float(w_max @ cov_ann @ w_max), 1e-12))), low_vol + 0.01)
     vol_grid = np.linspace(low_vol, high_vol, n_points)
 
     frontier: list[FrontierPoint] = []
@@ -665,12 +728,13 @@ def compute_efficient_frontier(
             {"type": "ineq", "fun": lambda w, tv=target_vol: tv - float(np.sqrt(max(float(w @ cov_ann @ w), 1e-12)))},
         ]
         res = minimize(
-            lambda w: -_portfolio_stats_fast(w, rets_np, rf_np, cov_ann, daily_spread)[0],
+            lambda w: -float(w @ mu_ann),
             last_w,
+            jac=lambda w: -mu_ann,
             method="SLSQP",
             bounds=bounds,
             constraints=cons,
-            options={"maxiter": 120, "ftol": 1e-6},
+            options={"maxiter": 80, "ftol": 1e-6},
         )
         cand = res.x if (res.success and not np.any(np.isnan(res.x))) else last_w
         last_w = cand
@@ -857,7 +921,7 @@ def suggest_portfolios(
     evaluated_count = int(prices_df.shape[1])
     full_daily_rets = prices_df.pct_change().dropna()
     rf_aligned = rf_series.reindex(full_daily_rets.index).ffill().bfill().fillna(0.0)
-    daily_rets = _prescreen_universe(full_daily_rets, rf_aligned, request.objective, max_assets=24)
+    daily_rets = _prescreen_universe(full_daily_rets, rf_aligned, request.objective, max_assets=20)
     tickers = list(daily_rets.columns)
     if evaluated_count > len(tickers):
         all_warnings.append(
@@ -902,7 +966,7 @@ def suggest_portfolios(
         margin_spread=request.margin_spread,
         extra_constraints=stock_constraints if stock_constraints else None,
         per_asset_upper_bounds=upper_bounds if has_stocks else None,
-        n_random_starts=3,
+        n_random_starts=2,
     )
     h_opt = _enforce_max_holdings(
         _prune_and_normalize(w_opt, tickers, request.allow_leverage),
@@ -961,7 +1025,7 @@ def suggest_portfolios(
             extra_constraints=stock_constraints if (stock_constraints and obj != "hrp") else None,
             per_asset_upper_bounds=upper_bounds if (has_stocks and obj != "hrp") else None,
             seed=42 + added,
-            n_random_starts=2,
+            n_random_starts=1,
         )
         h_alt = _enforce_max_holdings(
             _prune_and_normalize(w_alt, tickers, False if obj == "hrp" else request.allow_leverage),
@@ -999,7 +1063,7 @@ def suggest_portfolios(
         rf_daily=rf_aligned,
         max_single_weight=request.max_single_weight,
         margin_spread=request.margin_spread,
-        n_points=14,
+        n_points=12,
     )
     for sp in suggestions:
         frontier.append(

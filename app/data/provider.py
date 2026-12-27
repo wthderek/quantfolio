@@ -484,7 +484,7 @@ class YahooFredDataProvider(MarketDataProvider):
             warnings.extend(
                 self._ensure_tickers_cached(
                     regular_tickers,
-                    max_seconds=35.0 if skip_missing_or_late else None,
+                    max_seconds=20.0 if skip_missing_or_late else None,
                 )
             )
 
@@ -498,6 +498,39 @@ class YahooFredDataProvider(MarketDataProvider):
                 series_map[t] = s
 
         if sim_tickers:
+            # Batch-collect all underlying Yahoo symbols across all requested *SIM specs once
+            # instead of making 15-20 slow serial Yahoo requests.
+            sim_yahoo_all: list[str] = []
+            visited_specs: set[str] = set()
+
+            def _collect_sim_yahoo(sym: str) -> None:
+                k = sym.upper().strip()
+                if k in visited_specs:
+                    return
+                visited_specs.add(k)
+                sp = SIMULATED_SPECS.get(k)
+                if sp is None:
+                    return
+                if sp.live_ticker:
+                    sim_yahoo_all.append(sp.live_ticker)
+                for lg in sp.legs:
+                    if lg.source == "yahoo":
+                        sim_yahoo_all.append(lg.symbol)
+                if sp.base_sim_ticker:
+                    _collect_sim_yahoo(sp.base_sim_ticker)
+                if sp.stacked_weights:
+                    for comp_t, _ in sp.stacked_weights:
+                        _collect_sim_yahoo(comp_t)
+
+            for st in sim_tickers:
+                _collect_sim_yahoo(st)
+            if sim_yahoo_all:
+                self._ensure_tickers_cached(
+                    list(dict.fromkeys(sim_yahoo_all)),
+                    force_deep_history=True,
+                    max_seconds=20.0 if skip_missing_or_late else None,
+                )
+
             sim_memo: dict[str, pd.Series] = {}
             for st in sim_tickers:
                 s = self._resolve_simulated_ticker(st, sim_memo, warnings)
